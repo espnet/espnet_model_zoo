@@ -216,6 +216,26 @@ def test_hub_snapshot_accepts_files_linked_to_the_shared_blob_store(tmp_path):
     assert Path(out["asr_model_file"]).read_bytes() == b"w"
 
 
+def test_hub_model_unpacks_with_the_installed_huggingface_hub(tmp_path):
+    """Download and unpack a real Hub model with whatever cache layout is installed.
+
+    The synthetic layouts above follow one huggingface_hub version each; 0.1.12
+    passed them and still refused every model under huggingface_hub 2, whose
+    weights sit in a store shared across the cache. This one is laid out by
+    the installed huggingface_hub itself.
+    """
+    import huggingface_hub
+
+    out = ModelDownloader(tmp_path).download_and_unpack(
+        "espnet/kamo-naoyuki-mini_an4_asr_train_raw_bpe_valid.acc.best"
+    )
+    for key in ("asr_train_config", "asr_model_file", "lm_train_config", "lm_file"):
+        assert Path(out[key]).is_file(), key
+    weights = Path(out["asr_model_file"]).resolve()
+    if int(huggingface_hub.__version__.split(".")[0]) >= 2:
+        assert weights.is_relative_to(tmp_path.resolve() / "blobs")
+
+
 def test_snapshot_file_rejects_a_link_out_of_the_hub_cache(tmp_path):
     repo = tmp_path / "hub" / "models--espnet--model"
     snap = repo / "snapshots" / "abc"
