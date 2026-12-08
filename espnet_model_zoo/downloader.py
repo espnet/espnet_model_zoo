@@ -295,13 +295,19 @@ def _snapshot_file(root: Path, name: str) -> Path:
     if resolved.is_relative_to(root):
         return path
 
+    # huggingface_hub links each snapshot file to the repository's blob store.
+    # From 2.0 on, a large (LFS or Xet) blob there is itself a link to a store
+    # shared by every repository in the cache, ``hub/blobs/<xx>/<sha256>``.
     repo = root.parent.parent
     if (
         root.parent.name == "snapshots"
         and repo.name.startswith("models--")
         and path.is_symlink()
         and path.parent.resolve().is_relative_to(root)
-        and resolved.is_relative_to(repo / "blobs")
+        and (
+            resolved.is_relative_to(repo / "blobs")
+            or resolved.is_relative_to(repo.parent / "blobs")
+        )
         and resolved.is_file()
     ):
         return path
