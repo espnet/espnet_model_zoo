@@ -189,6 +189,66 @@ def test_hub_snapshot_accepts_files_linked_to_its_blob_store(tmp_path):
     assert "bpemodel: data/bpe.model" in (blobs / "config.yaml").read_text()
 
 
+def test_hub_snapshot_accepts_files_linked_to_the_shared_blob_store(tmp_path):
+    """Accept weights that huggingface_hub 2 keeps in the cache-wide blob store.
+
+    There ``models--<org>--<name>/blobs/<sha>`` is a link to
+    ``hub/blobs/<xx>/<sha>``, and 0.1.12 refused every model with such a file.
+    """
+    repo = tmp_path / "hub" / "models--espnet--model"
+    snap = repo / "snapshots" / "abc"
+    _fake_snapshot(snap)
+    blobs = repo / "blobs"
+    blobs.mkdir()
+    shared = tmp_path / "hub" / "blobs" / "73"
+    shared.mkdir(parents=True)
+    for name in ("meta.yaml", "exp/config.yaml"):
+        source = snap / name
+        source.rename(blobs / source.name)
+        source.symlink_to(blobs / source.name)
+    weights = snap / "exp" / "model.pth"
+    weights.rename(shared / "7358a2")
+    (blobs / "34822f").symlink_to(shared / "7358a2")
+    weights.symlink_to(blobs / "34822f")
+
+    out = ModelDownloader._unpack_cache_dir_for_huggingface(str(snap))
+    assert out["asr_model_file"] == str(snap / "exp/model.pth")
+    assert Path(out["asr_model_file"]).read_bytes() == b"w"
+
+
+def test_hub_model_unpacks_with_the_installed_huggingface_hub(tmp_path):
+    """Download and unpack a real Hub model with whatever cache layout is installed.
+
+    The synthetic layouts above follow one huggingface_hub version each; 0.1.12
+    passed them and still refused every model under huggingface_hub 2, whose
+    weights sit in a store shared across the cache. This one is laid out by
+    the installed huggingface_hub itself.
+    """
+    import huggingface_hub
+
+    out = ModelDownloader(tmp_path).download_and_unpack(
+        "espnet/kamo-naoyuki-mini_an4_asr_train_raw_bpe_valid.acc.best"
+    )
+    for key in ("asr_train_config", "asr_model_file", "lm_train_config", "lm_file"):
+        assert Path(out[key]).is_file(), key
+    weights = Path(out["asr_model_file"]).resolve()
+    if int(huggingface_hub.__version__.split(".")[0]) >= 2:
+        assert weights.is_relative_to(tmp_path.resolve() / "blobs")
+
+
+def test_snapshot_file_rejects_a_link_out_of_the_hub_cache(tmp_path):
+    repo = tmp_path / "hub" / "models--espnet--model"
+    snap = repo / "snapshots" / "abc"
+    snap.mkdir(parents=True)
+    outside = tmp_path / "blobs"
+    outside.mkdir()
+    (outside / "model.pth").write_bytes(b"w")
+    (snap / "model.pth").symlink_to(outside / "model.pth")
+
+    with pytest.raises(ValueError, match="resolves outside"):
+        _snapshot_file(snap.resolve(), "model.pth")
+
+
 @pytest.mark.parametrize("section,key", [("yaml_files", "config"), ("files", "model")])
 @pytest.mark.parametrize("absolute", [True, False])
 def test_hub_snapshot_validates_all_manifest_paths_before_writing(
