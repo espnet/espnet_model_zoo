@@ -8,6 +8,8 @@ from espnet_model_zoo.downloader import (
     ModelDownloader,
     _resolve_paths,
     _sidecar_dir,
+    _sidecar_file,
+    _snapshot_file,
     _unresolve_paths,
     cmd_download,
     cmd_query,
@@ -167,6 +169,86 @@ def _fake_snapshot(root: Path):
         "yaml_files:\n  asr_train_config: exp/config.yaml\n",
         encoding="utf-8",
     )
+
+
+def test_hub_snapshot_accepts_files_linked_to_its_blob_store(tmp_path):
+    repo = tmp_path / "models--espnet--model"
+    snap = repo / "snapshots" / "abc"
+    _fake_snapshot(snap)
+    blobs = repo / "blobs"
+    blobs.mkdir()
+    for name in ("meta.yaml", "exp/config.yaml", "exp/model.pth"):
+        source = snap / name
+        blob = blobs / source.name
+        source.rename(blob)
+        source.symlink_to(blob)
+
+    out = ModelDownloader._unpack_cache_dir_for_huggingface(str(snap))
+    assert out["asr_model_file"] == str(snap / "exp/model.pth")
+    assert Path(out["asr_train_config"]).is_file()
+    assert "bpemodel: data/bpe.model" in (blobs / "config.yaml").read_text()
+
+
+@pytest.mark.parametrize("section,key", [("yaml_files", "config"), ("files", "model")])
+@pytest.mark.parametrize("absolute", [True, False])
+def test_hub_snapshot_validates_all_manifest_paths_before_writing(
+    tmp_path, section, key, absolute
+):
+    snap = tmp_path / "snapshot"
+    _fake_snapshot(snap)
+    meta = snap / "meta.yaml"
+    manifest = yaml.safe_load(meta.read_text())
+    manifest[section][key] = (
+        str(snap / "exp/config.yaml") if absolute else "../snapshot/exp/config.yaml"
+    )
+    meta.write_text(yaml.safe_dump(manifest))
+
+    with pytest.raises(ValueError, match="relative snapshot file path"):
+        ModelDownloader._unpack_cache_dir_for_huggingface(str(snap))
+    assert not list(snap.rglob("*.resolved.yaml"))
+    assert not (snap / ".lock").exists()
+
+
+def test_sidecar_path_rejects_existing_symlink(tmp_path):
+    config = tmp_path / "config.yaml"
+    config.write_text("frontend: default\n")
+    (tmp_path / "config.resolved.yaml").symlink_to(config)
+
+    with pytest.raises(ValueError, match="must not follow a symlink"):
+        _sidecar_file(tmp_path, Path("config.resolved.yaml"))
+
+
+def test_snapshot_file_rejects_a_linked_directory_outside_its_root(tmp_path):
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    separate_directory = tmp_path / "other"
+    separate_directory.mkdir()
+    (separate_directory / "config.yaml").write_text("frontend: default\n")
+    (snapshot / "exp").symlink_to(separate_directory, target_is_directory=True)
+
+    with pytest.raises(ValueError, match="resolves outside"):
+        _snapshot_file(snapshot.resolve(), "exp/config.yaml")
+
+
+def test_hub_snapshot_writes_nothing_through_a_linked_directory(tmp_path):
+    """The config named in meta.yaml lies in a directory linked out of the
+    snapshot; resolving it must not write a sidecar beside the link target."""
+    snapshot = tmp_path / "snapshot"
+    snapshot.mkdir()
+    separate_directory = tmp_path / "other"
+    separate_directory.mkdir()
+    (separate_directory / "config.yaml").write_text("frontend: default\n")
+    (snapshot / "exp").symlink_to(separate_directory, target_is_directory=True)
+    (snapshot / "meta.yaml").write_text(
+        yaml.safe_dump(
+            {"yaml_files": {"asr_train_config": "exp/config.yaml"}, "files": {}}
+        )
+    )
+
+    with pytest.raises(ValueError, match="resolves outside"):
+        ModelDownloader._unpack_cache_dir_for_huggingface(str(snapshot))
+    assert sorted(p.name for p in separate_directory.iterdir()) == ["config.yaml"]
+    assert not (snapshot / ".lock").exists()
 
 
 def test_hub_snapshot_stays_pristine_and_survives_a_move(tmp_path):

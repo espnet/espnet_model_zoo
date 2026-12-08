@@ -282,6 +282,40 @@ def _inside(path: Path, root: Path) -> bool:
     return path == root or path.startswith(root + os.sep)
 
 
+def _snapshot_file(root: Path, name: str) -> Path:
+    """Validate a manifest path while preserving its location in the snapshot."""
+    if not isinstance(name, str):
+        raise ValueError(f"Expected a relative snapshot file path, got {name!r}")
+    relative = Path(name)
+    if not relative.parts or relative.is_absolute() or ".." in relative.parts:
+        raise ValueError(f"Expected a relative snapshot file path, got {name!r}")
+
+    path = root / relative
+    resolved = path.resolve()
+    if resolved.is_relative_to(root):
+        return path
+
+    repo = root.parent.parent
+    if (
+        root.parent.name == "snapshots"
+        and repo.name.startswith("models--")
+        and path.is_symlink()
+        and path.parent.resolve().is_relative_to(root)
+        and resolved.is_relative_to(repo / "blobs")
+        and resolved.is_file()
+    ):
+        return path
+    raise ValueError(f"Snapshot file {name!r} resolves outside {root}")
+
+
+def _sidecar_file(root: Path, name: Path) -> Path:
+    """Keep generated cache files away from links in downloaded snapshots."""
+    path = root / name
+    if path.is_symlink() or path.resolve() != root.resolve() / name:
+        raise ValueError(f"Generated cache file {path} must not follow a symlink")
+    return path
+
+
 # Bumped whenever _resolve_paths changes what it writes, so the sidecars a
 # previous version left in everyone's cache are regenerated instead of reused.
 _RESOLVER_VERSION = 2
@@ -511,8 +545,8 @@ class ModelDownloader:
         rewrote in place is healed by locating each missing absolute path by
         its tail under the current ``cache_dir``.
         """
-        cache_dir = Path(cache_dir)
-        meta_yaml = cache_dir / "meta.yaml"
+        cache_dir = Path(cache_dir).resolve()
+        meta_yaml = _snapshot_file(cache_dir, "meta.yaml")
         # The sidecars normally live beside the configs, which keeps a model
         # self-contained. A snapshot that cannot be written to - a cache
         # shared read-only on a cluster, or baked into an image - gets them
@@ -521,9 +555,6 @@ class ModelDownloader:
         work_dir = (
             cache_dir if os.access(cache_dir, os.W_OK) else _sidecar_dir(cache_dir)
         )
-        lock_file = work_dir / ".lock"
-        root_file = work_dir / ".resolved_root"
-
         if not meta_yaml.exists():
             # Uploaded by hand rather than packed: nothing says which file is
             # the training config or the checkpoint, so name them explicitly.
@@ -548,6 +579,19 @@ class ModelDownloader:
             assert isinstance(yaml_files, dict), type(yaml_files)
             assert isinstance(files, dict), type(files)
 
+        # Validate the complete manifest before creating any generated files.
+        configs = {}
+        for key, value in yaml_files.items():
+            src = _snapshot_file(cache_dir, value)
+            name = src.relative_to(cache_dir)
+            name = name.with_name(name.stem + ".resolved" + name.suffix)
+            configs[key] = (src, _sidecar_file(work_dir, name))
+        artifacts = {
+            key: str(_snapshot_file(cache_dir, value)) for key, value in files.items()
+        }
+        lock_file = _sidecar_file(work_dir, Path(".lock"))
+        root_file = _sidecar_file(work_dir, Path(".resolved_root"))
+
         retval = {}
         with FileLock(lock_file):
             # The marker holds the resolver's version as well as the
@@ -559,10 +603,7 @@ class ModelDownloader:
                 not root_file.exists()
                 or root_file.read_text(encoding="utf-8").strip() != stamp
             )
-            for key, value in yaml_files.items():
-                src = cache_dir / value
-                dst = work_dir / value
-                dst = dst.with_name(dst.stem + ".resolved" + dst.suffix)
+            for key, (src, dst) in configs.items():
                 dst.parent.mkdir(parents=True, exist_ok=True)
                 if stale or not dst.exists():
                     with src.open("r", encoding="utf-8") as f:
@@ -576,8 +617,7 @@ class ModelDownloader:
                 retval[key] = str(dst)
             root_file.write_text(stamp, encoding="utf-8")
 
-        for key, value in files.items():
-            retval[key] = str(cache_dir / value)
+        retval.update(artifacts)
         return retval
 
     def download(
