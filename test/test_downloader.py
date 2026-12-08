@@ -231,8 +231,10 @@ def test_snapshot_file_rejects_a_linked_directory_outside_its_root(tmp_path):
 
 
 def test_hub_snapshot_writes_nothing_through_a_linked_directory(tmp_path):
-    """The config named in meta.yaml lies in a directory linked out of the
-    snapshot; resolving it must not write a sidecar beside the link target."""
+    """Refuse a config in a directory linked out of the snapshot, writing nothing.
+
+    Without the check the resolved sidecar is written beside the link target.
+    """
     snapshot = tmp_path / "snapshot"
     snapshot.mkdir()
     separate_directory = tmp_path / "other"
